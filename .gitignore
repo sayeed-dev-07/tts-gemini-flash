@@ -1,0 +1,12 @@
+.env
+.env.*
+!.env.example
+keys.txt
+quota_tracker.json
+quota_tracker.tmp
+story_cache/
+exports/
+__pycache__/
+*.pyc
+.venv/
+venv/

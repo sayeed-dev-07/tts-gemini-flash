@@ -1,0 +1,10 @@
+.env
+keys.txt
+story_cache/
+exports/
+quota_tracker.json
+__pycache__/
+*.pyc
+*.pyo
+.git/
+.gitignore

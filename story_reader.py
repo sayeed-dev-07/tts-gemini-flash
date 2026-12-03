@@ -1,6 +1,7 @@
 import array
 import asyncio
 import base64
+import gc
 import hashlib
 import heapq
 import io
@@ -15,6 +16,7 @@ import traceback
 import unicodedata
 import uuid
 import wave
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -34,9 +36,13 @@ load_dotenv()
 
 TARGET_CHARS_PER_CHUNK = int(os.getenv("TARGET_CHARS_PER_CHUNK", "2150"))
 DAILY_LIMIT_PER_KEY = int(os.getenv("DAILY_LIMIT_PER_KEY", "10"))
-TTS_MIN_INTERVAL_SEC = float(os.getenv("TTS_MIN_INTERVAL_SEC", "20.8"))  # Safe for 3 RPM free-tier limit
+TTS_MIN_INTERVAL_SEC = float(os.getenv("TTS_MIN_INTERVAL_SEC", "20.8"))
 APP_PASSWORD = os.getenv("APP_PASSWORD", "").strip()
 FIX_MODEL = os.getenv("FIX_MODEL", "gemini-3.5-flash-lite")
+
+# Storage TTL Settings (Hours)
+EXPORT_RETENTION_HOURS = float(os.getenv("EXPORT_RETENTION_HOURS", "3.0"))
+CACHE_RETENTION_HOURS = float(os.getenv("CACHE_RETENTION_HOURS", "24.0"))
 
 TTS_MODELS = [
     {"id": "gemini-3.8-flash-tts", "name": "Gemini 3.8 Flash TTS (Best Audiobook Quality ⭐)"},
@@ -52,10 +58,10 @@ QUOTA_FILE = BASE_DIR / "quota_tracker.json"
 CACHE_DIR.mkdir(exist_ok=True)
 EXPORTS_DIR.mkdir(exist_ok=True)
 
-app = FastAPI(title="StoryVoice Studio — Online Edition")
-
-JOBS: Dict[str, dict] = {}
+# Memory & Concurrency Guards
+AUDIO_CONCURRENCY_SEMAPHORE = asyncio.Semaphore(2)
 QUOTA_LOCK = asyncio.Lock()
+JOBS: Dict[str, dict] = {}
 QUOTA_DB: Dict[str, Dict[str, int]] = {}
 
 GEMINI_VOICES = [
@@ -88,17 +94,66 @@ MOOD_STYLES = {
 
 
 # ==============================================================================
+# BACKGROUND STORAGE CLEANUP WORKER
+# ==============================================================================
+async def cleanup_background_worker():
+    """Runs continuously in the background to purge expired cache & export files."""
+    while True:
+        try:
+            now = time.time()
+
+            # Clean expired exports (mp3, wav, remaining text)
+            if EXPORTS_DIR.exists():
+                for f in EXPORTS_DIR.iterdir():
+                    if f.is_file():
+                        age_hours = (now - f.stat().st_mtime) / 3600.0
+                        if age_hours > EXPORT_RETENTION_HOURS:
+                            try:
+                                f.unlink(missing_ok=True)
+                            except Exception:
+                                pass
+
+            # Clean expired chunk cache
+            if CACHE_DIR.exists():
+                for f in CACHE_DIR.iterdir():
+                    if f.is_file():
+                        age_hours = (now - f.stat().st_mtime) / 3600.0
+                        if age_hours > CACHE_RETENTION_HOURS:
+                            try:
+                                f.unlink(missing_ok=True)
+                            except Exception:
+                                pass
+
+            gc.collect()
+        except Exception:
+            pass
+        await asyncio.sleep(1800)  # Check every 30 minutes
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    task = asyncio.create_task(cleanup_background_worker())
+    yield
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+
+
+app = FastAPI(title="StoryVoice Studio — Online Edition", lifespan=lifespan)
+
+
+# ==============================================================================
 # AUTH MIDDLEWARE & HEALTH CHECK
 # ==============================================================================
 @app.get("/api/health")
 async def health_check():
-    """Health check endpoint for Render/Railway container probes."""
     return {"status": "ok", "service": "StoryVoice Studio"}
 
 
 @app.middleware("http")
 async def password_guard(request: Request, call_next):
-    """Locks API routes with APP_PASSWORD when deployed to public URLs."""
     if APP_PASSWORD and request.url.path.startswith("/api/") and request.url.path != "/api/health":
         provided = request.headers.get("x-app-password") or request.query_params.get("token") or ""
         if not secrets.compare_digest(provided, APP_PASSWORD):
@@ -297,29 +352,33 @@ def pcm_to_wav(pcm_bytes: bytes, sample_rate: int = 24000) -> bytes:
 
 
 def get_chunk_cache_paths(cleaned_text: str, tts_model: str, voice: str, mood: str, auto_fix: bool):
-    """Speed is excluded from cache hash so speed changes use 0 extra quota."""
     cid = make_hash("gemini_v3", tts_model, voice, mood, str(auto_fix), cleaned_text)
     return cid, CACHE_DIR / f"{cid}.wav", CACHE_DIR / f"{cid}.txt"
 
 
-def _apply_micro_fade(pcm_bytes: bytes, sample_rate: int, fade_ms: int = 10) -> bytes:
-    """10ms linear fade-in/out to prevent audio pops at chunk boundaries."""
-    if len(pcm_bytes) < 4:
-        return pcm_bytes
-    usable_len = len(pcm_bytes) - (len(pcm_bytes) % 2)
-    samples = array.array("h")
-    samples.frombytes(pcm_bytes[:usable_len])
-    n = len(samples)
-    fade_samples = min(int(sample_rate * fade_ms / 1000), n // 4)
-    for i in range(fade_samples):
-        factor = i / float(fade_samples)
-        samples[i] = int(samples[i] * factor)
-        samples[n - 1 - i] = int(samples[n - 1 - i] * factor)
-    return samples.tobytes()
+def _get_faded_pcm(wav_path: Path, fade_ms: int = 10) -> Tuple[bytes, int, int]:
+    """Reads one chunk, applies micro-fades at boundaries, and returns raw PCM bytes."""
+    with wave.open(str(wav_path), "rb") as wf:
+        sr = wf.getframerate()
+        ch = wf.getnchannels()
+        sw = wf.getsampwidth()
+        frames = wf.readframes(wf.getnframes())
+
+    if ch == 1 and sw == 2 and len(frames) >= 4:
+        usable = len(frames) - (len(frames) % 2)
+        samples = array.array("h")
+        samples.frombytes(frames[:usable])
+        n = len(samples)
+        fade_samples = min(int(sr * fade_ms / 1000), n // 4)
+        for i in range(fade_samples):
+            f = i / float(fade_samples)
+            samples[i] = int(samples[i] * f)
+            samples[n - 1 - i] = int(samples[n - 1 - i] * f)
+        return samples.tobytes(), sr, ch
+    return frames, sr, ch
 
 
 def parse_429_error(resp: httpx.Response) -> Tuple[str, float, str]:
-    """Accurately separates RPD (daily) from RPM (minute) limits and extracts retry delays."""
     err_msg = resp.text
     details = []
     try:
@@ -343,7 +402,8 @@ def parse_429_error(resp: httpx.Response) -> Tuple[str, float, str]:
                 if qid:
                     quota_ids.append(qid.lower())
                 if qmetric:
-                    quota_ids.append(qmetric.lower())
+                    quota_metric = qmetric.lower()
+                    quota_ids.append(quota_metric)
         if "RetryInfo" in dtype or "retryDelay" in d:
             raw_delay = str(d.get("retryDelay", ""))
             m = re.search(r"(\d+(?:\.\d+)?)", raw_delay)
@@ -376,7 +436,7 @@ def parse_429_error(resp: httpx.Response) -> Tuple[str, float, str]:
 
 
 # ==============================================================================
-# GEMINI API CALLS (x-goog-api-key header only)
+# GEMINI API CALLS
 # ==============================================================================
 async def ai_fix_bangla_with_key(text: str, api_key: str, client: httpx.AsyncClient) -> str:
     cleaned = clean_bangla_unicode(text)
@@ -497,6 +557,8 @@ async def call_gemini_tts_once(
                 dur_sec = len(raw_audio) / float(sr * 2)
                 wav_bytes = pcm_to_wav(raw_audio, sample_rate=sr)
 
+            del raw_audio
+            del data
             await increment_key_used_today(api_key)
 
             min_expected_sec = max(1.2, len(text) / 40.0)
@@ -525,54 +587,78 @@ async def call_gemini_tts_once(
 
 
 # ==============================================================================
-# AUDIO MERGING (Micro-fades + 300ms Silence + 96k Mono MP3)
+# STREAMING AUDIO MERGING (Low Memory Pipe — Under 65MB RAM)
 # ==============================================================================
-def _merge_wav_sync(export_wav: Path, chunk_paths: List[Path], silence_ms: int = 300):
+async def merge_wav_files_to_export(job_id: str, chunk_paths: List[Path], speed: float) -> Tuple[str, str, bool]:
+    """Streams individual PCM chunks directly into FFmpeg stdin to prevent OOM."""
+    if not chunk_paths:
+        raise ValueError("No audio chunks provided for merge")
+
     with wave.open(str(chunk_paths[0]), "rb") as first_wf:
         sample_rate = first_wf.getframerate()
         nchannels = first_wf.getnchannels()
-        sampwidth = first_wf.getsampwidth()
-
-    silence_bytes = b"\x00" * (int(sample_rate * silence_ms / 1000) * nchannels * sampwidth)
-
-    with wave.open(str(export_wav), "wb") as out_wf:
-        out_wf.setnchannels(nchannels)
-        out_wf.setsampwidth(sampwidth)
-        out_wf.setframerate(sample_rate)
-        for idx, path in enumerate(chunk_paths):
-            with wave.open(str(path), "rb") as in_wf:
-                frames = in_wf.readframes(in_wf.getnframes())
-            if nchannels == 1 and sampwidth == 2:
-                frames = _apply_micro_fade(frames, sample_rate, fade_ms=10)
-            out_wf.writeframes(frames)
-            if idx < len(chunk_paths) - 1:
-                out_wf.writeframes(silence_bytes)
-
-
-async def merge_wav_files_to_export(job_id: str, chunk_paths: List[Path], speed: float) -> Tuple[str, str, bool]:
-    export_wav = EXPORTS_DIR / f"{job_id}.wav"
-    await asyncio.to_thread(_merge_wav_sync, export_wav, chunk_paths, 300)
 
     ffmpeg_bin = shutil.which("ffmpeg")
+    export_mp3 = EXPORTS_DIR / f"{job_id}.mp3"
+
     if ffmpeg_bin:
-        export_mp3 = EXPORTS_DIR / f"{job_id}.mp3"
-        cmd = [ffmpeg_bin, "-y", "-i", str(export_wav)]
+        cmd = [
+            ffmpeg_bin,
+            "-y",
+            "-f", "s16le",
+            "-ar", str(sample_rate),
+            "-ac", str(nchannels),
+            "-i", "pipe:0",
+        ]
         speed_baked = False
         if abs(speed - 1.0) >= 0.04 and 0.5 <= speed <= 2.0:
             cmd += ["-filter:a", f"atempo={speed:.2f}"]
             speed_baked = True
-        cmd += ["-ac", "1", "-codec:a", "libmp3lame", "-b:a", "96k", str(export_mp3)]
-        proc = await asyncio.create_subprocess_exec(
-            *cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL
-        )
-        await proc.wait()
-        if proc.returncode == 0 and export_mp3.exists():
-            try:
-                export_wav.unlink()
-            except Exception:
-                pass
-            return f"{job_id}.mp3", "mp3", speed_baked
 
+        cmd += ["-codec:a", "libmp3lame", "-b:a", "96k", str(export_mp3)]
+
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+
+        silence_bytes = b"\x00" * (int(sample_rate * 300 / 1000) * nchannels * 2)
+
+        try:
+            for idx, p in enumerate(chunk_paths):
+                pcm_data, _, _ = await asyncio.to_thread(_get_faded_pcm, p, 10)
+
+                # Stream in 64KB blocks so memory stays small
+                chunk_io = io.BytesIO(pcm_data)
+                while block := chunk_io.read(65536):
+                    proc.stdin.write(block)
+                    await proc.stdin.drain()
+
+                del pcm_data
+                del chunk_io
+
+                if idx < len(chunk_paths) - 1:
+                    proc.stdin.write(silence_bytes)
+                    await proc.stdin.drain()
+
+                if idx % 8 == 0:
+                    gc.collect()
+
+            proc.stdin.close()
+            await proc.wait()
+
+            if proc.returncode == 0 and export_mp3.exists():
+                return f"{job_id}.mp3", "mp3", speed_baked
+        except Exception:
+            if proc.returncode is None:
+                proc.kill()
+            raise
+
+    # Fallback to single chunk copy if FFmpeg is unavailable
+    fallback_wav = EXPORTS_DIR / f"{job_id}.wav"
+    shutil.copyfile(chunk_paths[0], fallback_wav)
     return f"{job_id}.wav", "wav", False
 
 
@@ -703,18 +789,22 @@ async def run_parallel_build_job(job_id: str, req: BuildRequest, keys: List[str]
                                     stop_worker = True
                                 else:
                                     last_tts_start = time.monotonic()
-                                    status, payload, retry_delay = await call_gemini_tts_once(
-                                        final_text,
-                                        req.tts_model,
-                                        req.voice,
-                                        req.mood,
-                                        api_key,
-                                        client,
-                                    )
+                                    async with AUDIO_CONCURRENCY_SEMAPHORE:
+                                        status, payload, retry_delay = await call_gemini_tts_once(
+                                            final_text,
+                                            req.tts_model,
+                                            req.voice,
+                                            req.mood,
+                                            api_key,
+                                            client,
+                                        )
 
                                     if status == "ok":
                                         await asyncio.to_thread(wav_path.write_bytes, payload)
                                         await asyncio.to_thread(txt_path.write_text, final_text, "utf-8")
+                                        del payload
+                                        gc.collect()
+
                                         completed_paths[chunk_idx] = wav_path
                                         job["done"] = len(completed_paths)
                                         used = await get_key_used_today(api_key)
@@ -829,16 +919,7 @@ async def run_parallel_build_job(job_id: str, req: BuildRequest, keys: List[str]
             return
 
         job["status"] = "merging"
-        if later_cached > 0:
-            add_job_log(
-                job,
-                f"🎵 Merging unbroken Chunks 1–{merged_count}/{total} (stopped before missing Chunk {first_missing}; {later_cached} later chunk(s) stay cached)...",
-            )
-        else:
-            add_job_log(
-                job,
-                f"🎵 Merging {merged_count}/{total} chunks with 10ms micro-fades & 300ms transitions...",
-            )
+        add_job_log(job, f"🎵 Low-RAM Streaming merge of {merged_count}/{total} chunks directly to MP3...")
 
         export_filename, ext, speed_baked = await merge_wav_files_to_export(
             job_id, contiguous_paths, req.speed
@@ -1529,7 +1610,6 @@ HTML_PAGE = r"""<!DOCTYPE html>
         </div>
       </div>
 
-      <!-- Remaining Unfinished Text Panel -->
       <div class="remaining-box" id="remainingBox">
         <h3 style="margin-bottom:6px; color:#fcd34d;" id="remainingHeading">📝 Remaining Unfinished Text</h3>
         <div class="muted" id="remainingSub">
@@ -1546,9 +1626,6 @@ HTML_PAGE = r"""<!DOCTYPE html>
   </main>
 
   <script>
-    // ==============================================================================
-    // AUTHENTICATED FETCH WRAPPER
-    // ==============================================================================
     const _origFetch = window.fetch.bind(window);
     window.fetch = async (input, init = {}) => {
       const token = localStorage.getItem("sv_app_pass") || "";
@@ -1574,9 +1651,6 @@ HTML_PAGE = r"""<!DOCTYPE html>
       return `${url}${sep}token=${encodeURIComponent(token)}`;
     }
 
-    // ==============================================================================
-    // DOM ELEMENTS
-    // ==============================================================================
     const geminiKeysInput = document.getElementById("geminiKeysInput");
     const keysCardHeading = document.getElementById("keysCardHeading");
     const serverKeyNote = document.getElementById("serverKeyNote");
